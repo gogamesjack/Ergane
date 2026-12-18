@@ -1,0 +1,63 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ergane browser replay smoke tests</title><link rel="stylesheet" href="../theme.css"><body style="padding:24px"><h1>Ergane browser replay tests</h1><p>Runs the actual browser Canvas 2D renderer, including real pixel reads.</p><pre id="results" role="status">Running…</pre><script src="../ergane.js"></script><script>
+(async()=>{
+const {canvas,Renderer,applyMove,transformedSelection,historyThumbnail}=ErganeModules.engine;
+const {documentModel,layer,op,exportProject,importProject,moveGroups}=ErganeModules.core;
+const {shapeRuns,BRUSHES}=ErganeModules.premium;
+const out=document.querySelector('#results');out.textContent='';let pass=0,fail=0;
+function assert(x,msg='Assertion failed'){if(!x)throw new Error(msg)}
+function rgba(c,x,y){return [...c.getContext('2d').getImageData(x,y,1,1).data]}
+function data(c){return c.getContext('2d').getImageData(0,0,c.width,c.height).data}
+function equal(a,b){return a.length===b.length&&a.every((v,i)=>v===b[i])}
+async function test(name,fn){try{await fn();pass++;out.textContent+='PASS: '+name+'\n'}catch(e){fail++;out.textContent+='FAIL: '+name+' — '+e.message+'\n';console.error(e)}}
+const selection={runs:shapeRuns(20,20,'rect',[[2,2],[6,6]]),feather:0};
+const fill={type:'select-fill',color:[0,100,50,1],selection};
+await test('Selection clips pigment; translation removes source and moves selected ink',()=>{
+ const c=canvas(20,20);applyMove(c,fill,{});assert(rgba(c,3,3)[0]===255);assert(rgba(c,1,1)[3]===0);
+ const m={type:'transform',selection,bounds:{x:2,y:2,w:4,h:4},dx:7,dy:0,rotation:0,sx:1,sy:1,smooth:false};
+ applyMove(c,m,{});assert(rgba(c,3,3)[3]===0);assert(rgba(c,10,3)[0]===255);
+ const moved=transformedSelection(selection,20,20,m);assert(moved.runs.includes(49),'Moved mask should begin at x=9');
+});
+await test('Numeric rotation and scale replay; independent copy uses original recipe',()=>{
+ const c=canvas(20,20);applyMove(c,fill,{});
+ applyMove(c,{type:'transform',selection,bounds:{x:2,y:2,w:4,h:4},dx:5,dy:5,rotation:90,sx:2,sy:1,smooth:false},{});
+ assert(rgba(c,9,9)[0]===255);assert(rgba(c,3,3)[3]===0);
+ const dest=canvas(20,20);applyMove(dest,{type:'paste',recipe:[fill],selection,bounds:{x:2,y:2,w:4,h:4},dx:0,dy:0,rotation:0,sx:1,sy:1,smooth:false},{});
+ assert(rgba(dest,3,3)[0]===255&&rgba(dest,9,9)[3]===0);
+});
+await test('Every textured preset produces ink and repeats pixel-for-pixel from same seed',()=>{
+ for(let [name,b] of Object.entries(BRUSHES)){let a=canvas(48,48),c=canvas(48,48);let m={type:'brush',brush:name,points:[[10,10,1],[35,34,1]],size:12,color:[18,70,40,.8],hardness:b.hardness,spacing:b.spacing,flow:b.flow,angle:b.angle,seed:42};applyMove(a,m,{});applyMove(c,m,{});let d=data(a);assert(d.some((v,i)=>i%4===3&&v>0),name+' has no ink');assert(equal(d,data(c)),name+' is not deterministic')}
+});
+await test('Layer clipping and alpha lock honor underlying alpha',async()=>{
+ let p=documentModel('clip',20,20),base=p.active,top=layer('Clip',{clipToBelow:true});p.layers.push(top);p.moves=[op(base,'select-fill',{color:[0,100,50,1],selection}),op(top.id,'select-fill',{color:[120,100,50,1]})];let c=canvas(20,20),r=new Renderer(c);await r.rebuild(p);assert(rgba(c,3,3)[1]===255);assert(rgba(c,0,0)[3]===0);
+ let b=r.layers.get(base);applyMove(b,{type:'select-fill',color:[240,100,50,1],alphaLock:true},{});assert(rgba(b,3,3)[2]===255);assert(rgba(b,0,0)[3]===0);
+});
+await test('Round-trip through .ergane and transfer transform replay without flattening',async()=>{
+ let p=documentModel('archive',20,20),base=p.active,other=layer('Other');p.layers.push(other);let f=op(base,'select-fill',{color:[0,100,50,1],selection}),t=op(base,'transform',{selection,bounds:{x:2,y:2,w:4,h:4},dx:7,dy:0,rotation:0,sx:1,sy:1,smooth:false});p.moves=[f,t];
+ let c=canvas(20,20),r=new Renderer(c);await r.rebuild(p);let q=await importProject(exportProject(p));let a=canvas(20,20),rr=new Renderer(a);await rr.rebuild(q);assert(equal(data(c),data(a)));
+ moveGroups(q,new Set([f.group,t.group]),other.id);await rr.rebuild(q);assert(equal(data(c),data(a)));assert(rgba(rr.layers.get(base),10,3)[3]===0&&rgba(rr.layers.get(other.id),10,3)[0]===255);
+});
+await test('Incremental stroke preview and dirty-region commit match full replay',async()=>{
+ let p=documentModel('preview',64,64),id=p.active,c=canvas(64,64),r=new Renderer(c);await r.rebuild(p);
+ let m=op(id,'brush',{brush:'charcoal',points:[[7,9,1]],size:8,color:[18,70,40,.8],hardness:45,flow:65,spacing:27,angle:15,seed:42});
+ r.draft(p,m);m.points.push([18,20,.7],[31,27,.8]);r.draft(p,m);m.points.push([42,45,1]);r.draft(p,m);let draftData=data(c).slice();
+ p.moves.push(m);r.append(p,m);let finalData=data(c).slice(),ref=canvas(64,64),rr=new Renderer(ref);await rr.rebuild(p);let referenceData=data(ref);if(!equal(finalData,referenceData)){let max=0,changed=0;for(let i=0;i<finalData.length;i++){let diff=Math.abs(finalData[i]-referenceData[i]);if(diff){changed++;max=Math.max(max,diff)}}throw Error('Commit differs from full replay: '+changed+' channels, maximum '+max+'; layer equal='+equal(data(r.layers.get(id)),data(rr.layers.get(id))))}
+ let diff=0;for(let i=0;i<draftData.length;i+=4){diff=Math.max(diff,Math.abs(draftData[i+3]-finalData[i+3]));for(let k=0;k<3;k++)diff=Math.max(diff,Math.abs(draftData[i+k]*draftData[i+3]/255-finalData[i+k]*finalData[i+3]/255))}assert(diff<=5,'Live preview differs noticeably from commit');
+});
+await test('Rebuild preserves unchanged layer canvas and replays only changed history',async()=>{
+ let p=documentModel('reuse',20,20),id=p.active,other=layer('Other');p.layers.push(other);let a=op(id,'select-fill',{color:[0,100,50,1],selection}),b=op(other.id,'select-fill',{color:[120,100,50,1],selection});p.moves=[a,b];let c=canvas(20,20),r=new Renderer(c);await r.rebuild(p);let untouched=r.layers.get(other.id),rev=r.revisions.get(other.id);
+ p.moves.push(op(id,'clear',{selection}));await r.rebuild(p);assert(r.layers.get(other.id)===untouched&&r.revisions.get(other.id)===rev,'Unchanged layer replayed');
+ p.moves.pop();await r.rebuild(p);let fresh=new Renderer(canvas(20,20));await fresh.rebuild(p);assert(equal(data(c),data(fresh.view)),'Undo cache stale');
+});
+await test('Gradient fill clips to a connected area and fades between two pigments',()=>{
+ let c=canvas(20,12),ctx=c.getContext('2d');ctx.fillStyle='black';ctx.fillRect(10,0,1,12);
+ applyMove(c,{type:'gradient',points:[[1,5],[9,5]],gradientScope:'connected',tolerance:0,color:[0,100,50,1],color2:[240,100,50,1]},{});assert(rgba(c,2,5)[0]>rgba(c,2,5)[2]);assert(rgba(c,8,5)[2]>rgba(c,8,5)[0]);assert(rgba(c,15,5)[3]===0,'Gradient crossed boundary');assert(rgba(c,10,5)[0]===0,'Boundary was changed');
+});
+await test('Edge softness changes brush falloff and remains deterministic',()=>{
+ let a=canvas(40,40),b=canvas(40,40),c=canvas(40,40),m={type:'brush',brush:'round',points:[[20,20,1]],size:20,color:[0,0,0,1],hardness:100,edgeSoftness:0,spacing:12,flow:100,angle:0,seed:42};applyMove(a,m,{});applyMove(b,{...m,edgeSoftness:100},{});applyMove(c,{...m,edgeSoftness:100},{});assert(rgba(a,27,20)[3]>rgba(b,27,20)[3]);assert(rgba(b,27,20)[3]>0);assert(equal(data(b),data(c)));
+});
+await test('Copy recipe pastes to a separate layer, then moves without altering the source',async()=>{
+ let p=documentModel('copy',24,24),base=p.active,other=layer('Paste');p.layers.push(other);let sel={runs:shapeRuns(24,24,'rect',[[2,2],[7,7]]),feather:0};let f=op(base,'select-fill',{color:[0,100,50,1],selection:sel}),paste=op(other.id,'paste',{recipe:[f],selection:sel,bounds:{x:2,y:2,w:5,h:5},dx:0,dy:0,sx:1,sy:1,rotation:0,smooth:false}),mv=op(other.id,'transform',{selection:sel,bounds:paste.bounds,dx:10,dy:0,sx:1,sy:1,rotation:0,smooth:false});p.moves=[f,paste,mv];let r=new Renderer(canvas(24,24),{captureHistory:true});await r.rebuild(p);assert(rgba(r.layers.get(base),3,3)[3]===255);assert(rgba(r.layers.get(other.id),3,3)[3]===0);assert(rgba(r.layers.get(other.id),13,3)[3]===255);let q=await importProject(exportProject(p)),rr=new Renderer(canvas(24,24));await rr.rebuild(q);assert(equal(data(r.view),data(rr.view)));let thumb=historyThumbnail([mv],24,24,r.historyMarks),pixels=data(thumb);assert(pixels.some((v,i)=>i%4===0&&v>180),'Missing actual change in history thumbnail');
+});
+out.textContent+='\n'+pass+' passed · '+fail+' failed';document.title=fail?'Ergane smoke tests failed':'Ergane smoke tests passed';
+})().catch(e=>{document.getElementById("results").textContent="Test initialization failed: "+e.message});
+</script></body></html>
